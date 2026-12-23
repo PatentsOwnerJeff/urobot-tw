@@ -93,3 +93,27 @@ def test_summary_only_omits_rule_text():
     assert "限前列腺增生" not in doc["text"]
     assert "條文內容" not in doc["text"]
     assert "FINASTERIDE" in doc["text"]
+
+
+def test_extract_text_from_real_pdf(tmp_path):
+    """用實際的合成 PDF 驗證 CI 已安裝 pypdf，且解析器可擷取條文文字。"""
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200, height=100)
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({
+            NameObject("/F1"): DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }),
+        }),
+    })
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 12 Tf 10 40 Td (Synthetic reimbursement test) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    path = tmp_path / "rule.pdf"
+    writer.write(path)
+    assert "Synthetic reimbursement test" in R.extract_text(path)

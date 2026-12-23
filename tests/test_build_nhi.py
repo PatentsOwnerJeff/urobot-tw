@@ -338,3 +338,87 @@ def test_ids_are_unique():
     dupes = DRUG_ROWS + [DRUG_ROWS[0]]
     docs = B.to_docs(B.parse(_csv_bytes(dupes)), "drugs", "測試")
     assert len({d["id"] for d in docs}) == len(docs)
+
+
+def test_fetch_retries_transient_http_errors(monkeypatch):
+    from unittest.mock import Mock
+    from urllib.error import HTTPError
+
+    good_response = Mock()
+    good_response.__enter__ = Mock(return_value=good_response)
+    good_response.__exit__ = Mock(return_value=False)
+    good_response.read.return_value = b"dataset"
+    opener = Mock(side_effect=[
+        HTTPError("https://example.invalid", 503, "Unavailable", {}, None),
+        good_response,
+    ])
+    sleep = Mock()
+    monkeypatch.setattr(B.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(B.time, "sleep", sleep)
+    assert B.fetch("test") == b"dataset"
+    assert opener.call_count == 2
+    sleep.assert_called_once_with(2)
+
+
+@pytest.mark.parametrize("code,headers,expected_calls", [
+    (403, {}, 1), (503, {}, 3), (429, {"Retry-After": "120"}, 1),
+])
+def test_fetch_fails_closed_when_unavailable(monkeypatch, code, headers, expected_calls):
+    from unittest.mock import Mock
+    from urllib.error import HTTPError
+
+    opener = Mock(side_effect=HTTPError("https://example.invalid", code, "error", headers, None))
+    sleep = Mock()
+    monkeypatch.setattr(B.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(B.time, "sleep", sleep)
+    with pytest.raises(HTTPError):
+        B.fetch("test")
+    assert opener.call_count == expected_calls
+    assert sleep.call_count == expected_calls - 1
+
+
+def test_fetch_respects_retry_after(monkeypatch):
+    from unittest.mock import Mock
+    from urllib.error import HTTPError
+
+    opener = Mock(side_effect=HTTPError(
+        "https://example.invalid", 429, "Rate Limit", {"Retry-After": "15"}, None
+    ))
+    sleep = Mock()
+    monkeypatch.setattr(B.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(B.time, "sleep", sleep)
+    with pytest.raises(HTTPError):
+        B.fetch("test", attempts=2)
+    sleep.assert_called_once_with(15)
+
+
+def test_fetch_restarts_truncated_download(monkeypatch):
+    from http.client import IncompleteRead
+    from unittest.mock import MagicMock, Mock
+
+    truncated = MagicMock()
+    truncated.__enter__.return_value.read.side_effect = IncompleteRead(b"partial", 100)
+    complete = MagicMock()
+    complete.__enter__.return_value.read.return_value = b"complete dataset"
+    opener = Mock(side_effect=[truncated, complete])
+    sleeper = Mock()
+    monkeypatch.setattr(B.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(B.time, "sleep", sleeper)
+    # 不拼接半截檔案；僅接受一次完整下載的內容。
+    assert B.fetch("test") == b"complete dataset"
+    assert opener.call_count == 2
+    sleeper.assert_called_once_with(2)
+
+
+def test_fetch_retries_remote_disconnect(monkeypatch):
+    from http.client import RemoteDisconnected
+    from unittest.mock import MagicMock, Mock
+
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = b"complete"
+    opener = Mock(side_effect=[RemoteDisconnected("Remote end closed connection"), response])
+    sleeper = Mock()
+    monkeypatch.setattr(B.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(B.time, "sleep", sleeper)
+    assert B.fetch("test") == b"complete"
+    sleeper.assert_called_once_with(2)

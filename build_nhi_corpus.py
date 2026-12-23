@@ -31,11 +31,15 @@ import argparse
 import collections
 import csv
 import datetime
+import email.utils
+import http.client
 import io
 import json
 import pathlib
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -125,12 +129,48 @@ UROLOGY_ATC_PREFIXES = ("G04", "G03B", "L02AE", "L02BB", "J01MB", "J01XE")
 
 # ---------------- 下載與解析 ----------------
 
-def fetch(rid, timeout=180):
+RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504}
+
+
+def _retry_delay(error, attempt):
+    """暫時性錯誤有限重試；尊重 Retry-After，太長則本次失敗而非提早重試。"""
+    delay = 2 ** attempt
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code not in RETRYABLE_HTTP:
+            return None
+        retry_after = error.headers.get("Retry-After") if error.headers else None
+        if retry_after:
+            try:
+                seconds = int(retry_after)
+            except ValueError:
+                try:
+                    when = email.utils.parsedate_to_datetime(retry_after)
+                    seconds = (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                except (ValueError, TypeError, OverflowError):
+                    return None
+            delay = max(delay, seconds)
+    elif not isinstance(error, (TimeoutError, ConnectionError, http.client.IncompleteRead)) and not (
+        isinstance(error, urllib.error.URLError)
+        and isinstance(error.reason, (TimeoutError, ConnectionError))
+    ):
+        return None
+    return delay if delay <= 60 else None
+
+
+def fetch(rid, timeout=180, attempts=3):
     url = API.format(rid=rid)
-    print(f"下載中：{url}")
     req = urllib.request.Request(url, headers={"User-Agent": "urobot-tw/0.1 (+https://github.com/PatentsOwnerJeff/urobot-tw)"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    for attempt in range(1, attempts + 1):
+        print(f"下載中：{url}（第 {attempt}/{attempts} 次）", flush=True)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+            delay = _retry_delay(error, attempt)
+            if attempt == attempts or delay is None:
+                raise
+            print(f"暫時性連線錯誤：{error}；{delay:g} 秒後重試。", flush=True)
+            time.sleep(delay)
 
 
 def parse(raw: bytes):

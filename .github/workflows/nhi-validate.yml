@@ -1,0 +1,56 @@
+name: 健保語料線上驗證（不發布）
+
+# 即使定期更新排程因長期無活動被停用，修改健保建置程式的 PR 仍可
+# 驗證 GitHub runner 能否下載官方資料。只讀，不提交分支、不開語料 PR。
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/nhi-refresh.yml'
+      - '.github/workflows/nhi-validate.yml'
+      - 'build_nhi_corpus.py'
+      - 'build_nhi_rules.py'
+      - 'corpus_diff.py'
+      - 'requirements.txt'
+      - 'requirements-dev.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: 安裝相依套件
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -c 'from pypdf import PdfReader'
+      - name: 保留現行語料供比對
+        run: |
+          mkdir -p .nhi-refresh/before
+          cp corpus/*.jsonl .nhi-refresh/before/
+      - name: 官方支付項目與用藥資料
+        run: python -u build_nhi_corpus.py
+      - name: 官方給付規定 PDF 全文
+        run: python -u build_nhi_rules.py
+      - name: 語料健全性檢查
+        run: python corpus_diff.py --old .nhi-refresh/before --new corpus --check --out .nhi-refresh/diff.md
+      - name: 重建索引與檢索測試
+        run: |
+          python ingest.py
+          python -m pytest -q
+      - name: 驗證結果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nhi-validation-diff
+          path: .nhi-refresh/diff.md
+          if-no-files-found: warn
