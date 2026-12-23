@@ -1,2 +1,4 @@
 -r requirements.txt
 pytest>=8.0,<9.0
+# 健保條文與指引 PDF 解析；排程與 CI 均安裝此檔。
+pypdf>=5.0,<7.0
