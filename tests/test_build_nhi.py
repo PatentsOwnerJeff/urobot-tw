@@ -422,3 +422,45 @@ def test_fetch_retries_remote_disconnect(monkeypatch):
     monkeypatch.setattr(B.time, "sleep", sleeper)
     assert B.fetch("test") == b"complete"
     sleeper.assert_called_once_with(2)
+
+
+def test_fetch_rejects_http_200_maintenance_page(monkeypatch):
+    from unittest.mock import MagicMock
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = b'\n<html lang="zh-Hant-TW">maintenance</html>'
+    opener = MagicMock(return_value=response)
+    monkeypatch.setattr(B.urllib.request, "urlopen", opener)
+    with pytest.raises(ValueError, match="維護公告"):
+        B.fetch("test")
+    assert opener.call_count == 1
+
+
+def test_validated_file_pair_is_atomic_and_offline(tmp_path, monkeypatch):
+    proc = tmp_path / "proc.csv"
+    drugs = tmp_path / "drugs.csv"
+    out = tmp_path / "corpus"
+    proc.write_bytes(_csv_bytes([dict(zip(PROC_HEADER, TRUE_POSITIVE_PROCS[0]))]))
+    drug = dict(DRUG_ROWS[0], **{"給付規定章節連結": ""})
+    drugs.write_bytes(_csv_bytes([drug]))
+    def no_network(*args, **kwargs):
+        pytest.fail("offline input must not access network")
+    monkeypatch.setattr(B, "fetch", no_network)
+    argv = ["build_nhi_corpus.py", "--procedures-file", str(proc), "--drugs-file",
+            str(drugs), "--source-date", "2026-12-28", "--procedures-source", "174450",
+            "--outdir", str(out)]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert B.main() == 0
+    original = (out / "nhi_procedures_urology.jsonl").read_text()
+    assert "https://data.gov.tw/dataset/174450" in original and "2026-12-28" in original
+    drug_original = (out / "nhi_drugs_urology.jsonl").read_bytes()
+    drugs.write_bytes(b"<html>maintenance</html>\n")
+    assert B.main() == 1
+    assert (out / "nhi_procedures_urology.jsonl").read_text() == original
+    assert (out / "nhi_drugs_urology.jsonl").read_bytes() == drug_original
+
+
+def test_drugs_missing_rule_link_column_is_rejected(tmp_path):
+    p = tmp_path / "drugs.csv"
+    p.write_bytes(_csv_bytes(DRUG_ROWS))
+    with pytest.raises(ValueError, match="給付規定章節連結"):
+        B.get_rows("drugs", p)
