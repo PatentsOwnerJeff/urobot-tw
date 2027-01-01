@@ -255,7 +255,7 @@ python eval.py --compare results/*.json          # 比較不同模型／設定�
 ### 自動更新
 
 健保署的支付標準與用藥品項檔會改版，過期的給付資訊會讓下游全部跟著錯。
-[`.github/workflows/nhi-refresh.yml`](.github/workflows/nhi-refresh.yml) 每月 1 日重建一次健保語料，
+[`.github/workflows/nhi-refresh.yml`](.github/workflows/nhi-refresh.yml) 每月 1 日重建健保語料；5、8 日為跨日備援（當月已有成功排程即跳過），
 有變動就開 PR——**不自動合併**，給付條件的變動有臨床意義，必須有人看過。
 
 PR 內文是 `corpus_diff.py` 產生的摘要，不是原始 diff：
@@ -273,8 +273,7 @@ PR 內文是 `corpus_diff.py` 產生的摘要，不是原始 diff：
 | `corpus_diff.py --check` | 段數暴跌／暴增、id 大量對不上、欄位整批消失、段落長度縮水 |
 | `pytest`（含檢索品質） | 語料換掉後排序退化 |
 
-第二道是整套設計的重點。健保署改欄位名稱時，建置腳本**不會拋例外**——
-欄位讀不到就變空字串，過濾條件比對不到就整批漏掉。沒有這道關卡，自動更新會變成
+第二道是整套設計的重點。健保署改欄位名稱時，建置腳本先檢查關鍵欄位；其餘欄位仍可能讀成空字串，過濾條件比對不到就整批漏掉。沒有這道關卡，自動更新會變成
 自動污染，而且不會有人發現，因為現行 CI 的檢索測試只跑示範語料。
 
 實際擋得住的幾種失效（`tests/test_corpus_diff.py` 每一種都有對應測試）：
@@ -295,6 +294,40 @@ mkdir -p /tmp/before && cp corpus/*.jsonl /tmp/before/
 python build_nhi_corpus.py && python build_nhi_rules.py
 python corpus_diff.py --old /tmp/before --new corpus --check
 ```
+
+### 健保署維護時的備援
+
+2027-01-01 排程中兩個資料端點均斷線；同日後續直接請求回傳維護 HTML，
+公告預計 2027-01-04 06:00（台灣時間）恢復。不能把 HTML 或舊快取當成新資料。
+跨日排程會在當月 5、8 日再嘗試，並保留全部校驗與人工審查。
+若官方服務仍無法使用，要等復站，不嘗試繞過服務限制。
+
+維護人員可從健保署正式開放資料頁下載兩份完整原始檔，再用同一組檔案建置。
+支付標準：[原 ODS 資料集](https://data.gov.tw/dataset/9405) 或
+[官方每日 CSV 資料集](https://data.gov.tw/dataset/174450)；用藥：
+[官方用藥品項 CSV](https://data.gov.tw/dataset/23715)（須含給付規定章節連結）。
+另一份官網固定欄寬的月報壓縮檔不是這個 CSV 的等同替代，
+不可直接轉成語料。下載日期與原始檔 SHA-256 需記錄，不得用舊檔冒充本月資料。
+以下在乾淨 checkout 實驗，不覆蓋正式語料：
+
+```bash
+set -e
+work="$(mktemp -d)"
+mkdir "$work/before" "$work/candidate"
+cp corpus/*.jsonl "$work/before/"
+cp corpus/*.jsonl "$work/candidate/"
+# 例：用 174450 的 CSV；若用原 ODS，移除 --procedures-source 174450
+python build_nhi_corpus.py --procedures-file /path/procedures.csv \
+  --drugs-file /path/drugs.csv --procedures-source 174450 \
+  --source-date YYYY-MM-DD --outdir "$work/candidate"
+python build_nhi_rules.py --from-file /path/drugs.csv --out "$work/candidate/nhi_drug_rules.jsonl"
+python corpus_diff.py --old "$work/before" --new "$work/candidate" --check
+```
+
+第二步仍需連線取得官方 PDF（若失敗，不提交候選語料）。
+比對通過後，在專用 checkout 複製候選 `nhi_*.jsonl`、執行
+`python ingest.py && python -m pytest -q`，人工確認取得資料日期、內容與變動摘要；
+只開 PR，不自動合併。禁止把原始下載檔、PDF 快取或合成測試資料提交至公開 repo。
 
 排程只碰 `nhi_*.jsonl`。EAU 指引語料有著作權、不隨 repo 散布，
 `corpus_diff.MANAGED` 明確排除，並由 `tests/test_corpus_diff.py` 守住。

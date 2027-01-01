@@ -164,7 +164,12 @@ def fetch(rid, timeout=180, attempts=3):
         print(f"下載中：{url}（第 {attempt}/{attempts} 次）", flush=True)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.read()
+                raw = r.read()
+                # 官網維護時可能回 HTTP 200 + HTML，而非資料檔。
+                # 不把維護通知／錯誤頁交給 CSV 解碼器。
+                if raw.lstrip().lower().startswith((b"<html", b"<!doctype html")):
+                    raise ValueError("健保署回傳 HTML 網頁（可能為維護公告），不是資料檔；請待復站後再試。")
+                return raw
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
             delay = _retry_delay(error, attempt)
             if attempt == attempts or delay is None:
@@ -427,10 +432,23 @@ def _aggregate_drugs(rows, fields, source_note):
 
 # ---------------- 主流程 ----------------
 
-def get_rows(kind, from_file):
-    if from_file:
-        return parse(pathlib.Path(from_file).read_bytes())
-    return parse(fetch(DATASETS[kind]["rid"]))
+def validate_rows(rows, kind):
+    """拒絕網頁、空檔以及缺少關鍵欄位的檔案，避免部分語料看似成功。"""
+    columns = set(rows[0]) if rows else set()
+    required = ("code", "name_zh", "name_en", "points", "start", "end") if kind == "procedures" else (
+        "code", "name_zh", "name_en", "ingredient", "price", "atc", "start", "end", "chapter")
+    missing = [key for key in required if not columns.intersection(FIELDS[kind][key])]
+    if kind == "drugs" and "給付規定章節連結" not in columns:
+        missing.append("給付規定章節連結")
+    if missing:
+        raise ValueError(f"{kind} 欄位可能對不上或資料為空，缺少：{', '.join(missing)}")
+    return rows
+
+
+def get_rows(kind, from_file, validate=True):
+    raw = pathlib.Path(from_file).read_bytes() if from_file else fetch(DATASETS[kind]["rid"])
+    rows = parse(raw)
+    return validate_rows(rows, kind) if validate else rows
 
 
 def inspect(rows, kind):
@@ -465,6 +483,11 @@ def main():
     ap = argparse.ArgumentParser(description="建置健保給付規範語料（政府開放資料）")
     ap.add_argument("--only", choices=sorted(DATASETS), help="只處理其中一份資料集")
     ap.add_argument("--from-file", help="用手動下載的檔案，不連網")
+    ap.add_argument("--procedures-file", help="官方支付標準檔（CSV/ODS），可搭配 --drugs-file 一起離線建置")
+    ap.add_argument("--drugs-file", help="官方用藥品項 CSV，可搭配 --procedures-file 一起離線建置")
+    ap.add_argument("--source-date", type=datetime.date.fromisoformat, help="離線檔案實際取得日期（YYYY-MM-DD）")
+    ap.add_argument("--procedures-source", choices=("9405", "174450"), default="9405",
+                    help="手動下載支付標準來源，174450 為官方每日 CSV 資料集")
     ap.add_argument("--inspect", action="store_true", help="只檢視欄位與樣本，不產語料")
     ap.add_argument("--outdir", default="corpus", help="輸出目錄（預設 corpus/）")
     ap.add_argument("--include-expired", action="store_true",
@@ -479,6 +502,20 @@ def main():
     kinds = [args.only] if args.only else list(DATASETS)
     if args.from_file and not args.only:
         ap.error("--from-file 必須搭配 --only 指定是哪一份資料集")
+    if args.from_file and (args.procedures_file or args.drugs_file):
+        ap.error("--from-file 不可與 --procedures-file / --drugs-file 並用")
+    if args.procedures_file or args.drugs_file:
+        if args.only or not (args.procedures_file and args.drugs_file):
+            ap.error("成對離線建置需同時指定 --procedures-file 和 --drugs-file，不使用 --only")
+    if args.procedures_source != "9405" and not (args.procedures_file or (args.from_file and args.only == "procedures")):
+        ap.error("--procedures-source 174450 僅用於明確指定的官方 CSV 檔")
+    if args.procedures_file and not args.inspect and not args.source_date:
+        ap.error("成對離線建置必須指定原始檔實際取得日期 --source-date")
+    if args.source_date and args.source_date > datetime.date.today():
+        ap.error("--source-date 不可晚於今日")
+    if args.source_date and not (args.from_file or args.procedures_file):
+        ap.error("--source-date 僅用於離線輸入")
+    input_files = {"procedures": args.procedures_file, "drugs": args.drugs_file}
 
     # 失敗必須反映在離開碼上。互動使用時看得到 ❌，但排程（nhi-refresh.yml）看不到——
     # 若這裡回 0，抓取全失敗會被當成「資料沒變動」，於是月復一月安靜地不更新，
@@ -490,7 +527,9 @@ def main():
         meta = DATASETS[kind]
         print(f"\n{'=' * 60}\n{meta['name']}（{meta['page']}）\n{'=' * 60}")
         try:
-            rows = get_rows(kind, args.from_file)
+            input_file = args.from_file or input_files[kind]
+            rows = (get_rows(kind, input_file, validate=False) if args.inspect
+                    else get_rows(kind, input_file))
         except Exception as e:
             print(f"❌ 取得失敗：{type(e).__name__}: {e}")
             print(f"   可改為手動下載後執行：\n"
@@ -502,9 +541,11 @@ def main():
             inspect(rows, kind)
             continue
 
-        fetched = datetime.date.today().isoformat()
+        fetched = (args.source_date or datetime.date.today()).isoformat()
+        page = ("https://data.gov.tw/dataset/174450" if kind == "procedures"
+                and args.procedures_source == "174450" else meta["page"])
         source = (f"{meta['name']}（衛生福利部中央健康保險署，"
-                  f"政府資料開放授權條款第1版；取自 {meta['page']}，"
+                  f"政府資料開放授權條款第1版；取自 {page}，"
                   f"資料擷取日期 {fetched}"
                   f"{'；含已失效項目' if args.include_expired else ''}）")
 

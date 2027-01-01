@@ -165,7 +165,7 @@ questions, enforced in CI at a 70% floor.
 ## Keeping the NHI corpus current
 
 [`.github/workflows/nhi-refresh.yml`](.github/workflows/nhi-refresh.yml) rebuilds the NHI
-corpora monthly and opens a PR when anything changed. PRs are **never auto-merged** —
+corpora on the first day of each month, with recovery attempts on days 5 and 8 only if no scheduled run has succeeded that month. It opens a PR when anything changed. PRs are **never auto-merged** —
 reimbursement changes carry clinical meaning and need a human reviewer. The PR body is a
 summary produced by `corpus_diff.py` (payment-point changes, additions, removals), not a
 raw JSONL diff.
@@ -178,8 +178,10 @@ Three gates must pass before a PR is opened:
 | `corpus_diff.py --check` | Count collapse *or explosion*, mass id mismatch, a field vanishing from every record, shrinking paragraph length |
 | `pytest` incl. retrieval quality | Ranking regressions introduced by the new corpus |
 
+For official-source outages, see the [paired local input recovery procedure](README.md#健保署維護時的備援). It never treats maintenance HTML or an old cache as a new dataset; final verification still needs official PDFs.
+
 The second gate is the point of the whole design. When the NHIA renames a column, the
-build scripts **do not raise** — unreadable fields become empty strings and unmatched
+build scripts now reject missing critical columns, but other unreadable fields may become empty strings and unmatched
 filters silently drop entire batches. Without this gate, scheduled updates would become
 scheduled corruption, unnoticed, because CI's retrieval tests only run on the demo corpus.
 
